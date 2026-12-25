@@ -150,6 +150,11 @@ export const de: Translations = {
     startConversation: "Starte eine Unterhaltung, um sie hier zu sehen",
     noMessages: "Keine Nachrichten",
     untitledSession: "Sitzung ohne Titel",
+    allProfiles: "Alle Profile",
+    currentProfileSessions: "Dieses Profil",
+    clusterSessions: "{count} Sitzungen",
+    expandCluster: "Gruppe ausklappen",
+    collapseCluster: "Gruppe einklappen",
     deleteSession: "Sitzung löschen",
     confirmDeleteTitle: "Sitzung löschen?",
     confirmDeleteMessage:

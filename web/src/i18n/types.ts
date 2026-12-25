@@ -222,6 +222,12 @@ export interface Translations {
     startConversation: string;
     noMessages: string;
     untitledSession: string;
+    /** Optional — English fallback until translated. */
+    allProfiles?: string;
+    currentProfileSessions?: string;
+    clusterSessions?: string;
+    expandCluster?: string;
+    collapseCluster?: string;
     deleteSession: string;
     confirmDeleteTitle: string;
     confirmDeleteMessage: string;
