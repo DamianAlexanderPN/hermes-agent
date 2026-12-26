@@ -123,6 +123,17 @@ def _admit_prompt_turn(
     Synthesized turns (auto-continue, wake-ups) call ``_run_prompt_submit`` directly — the
     bypass that once let a second backend run a duplicate turn."""
     held_lease = session.get("active_session_lease")
+    from hermes_cli.session_run_control import session_is_paused
+    pause_home = session.get("profile_home")
+    pause_sid = str(session.get("session_key") or sid)
+    if session_is_paused(pause_home, pause_sid) or session_is_paused(pause_home, sid):
+        logger.info("Refusing turn for session %s at _run_prompt_submit: session_paused", pause_sid)
+        with session["history_lock"]:
+            session["running"] = False
+            session.pop("_submit_user_row", None)
+        if report_ownership_refusal:
+            _emit("error", sid, {"message": "session_paused"})
+        return None
     # When the session already holds its lease this is a cheap dict check. See #94778.
     if not session.get("_closing") and (ownership_refusal := _ensure_active_session_slot(sid, session)) is not None:
         logger.info(
