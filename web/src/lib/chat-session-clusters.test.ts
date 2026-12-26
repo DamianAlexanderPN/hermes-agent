@@ -38,6 +38,7 @@ describe("groupSessionsForSidebar", () => {
         cluster_title: "PR #591",
         profile: "tim",
         last_active: 30,
+        run_state: "running",
       }),
       session({ id: "solo", title: "Other work", last_active: 20 }),
       session({
@@ -57,6 +58,7 @@ describe("groupSessionsForSidebar", () => {
       title: "PR #591",
       lastActive: 30,
       profiles: ["tim", "devin"],
+      runState: "running",
     });
     expect(grouped[0].kind === "cluster" && grouped[0].sessions.map((row) => row.id)).toEqual([
       "tim-1",

@@ -58,13 +58,24 @@ vi.mock('@/i18n', () => ({
         currentProfileSessions: 'This profile',
         clusterSessions: '{count} sessions',
         expandCluster: 'Expand cluster',
-        collapseCluster: 'Collapse cluster'
+        collapseCluster: 'Collapse cluster',
+        pauseSession: 'Pause',
+        resumeSession: 'Resume',
+        sessionRunning: 'Running',
+        sessionPaused: 'Paused'
       }
     }
   })
 }))
 
 vi.mock('@/lib/api', () => ({ api: { getSessions } }))
+
+const runControl = vi.hoisted(() => ({
+  pauseSession: vi.fn(async () => ({ ok: true })),
+  resumeSession: vi.fn(async () => ({ ok: true }))
+}))
+
+vi.mock('@/lib/session-run-control', () => runControl)
 
 const profileScope = vi.hoisted(() => ({
   currentProfile: 'default',
@@ -112,6 +123,8 @@ describe('ChatSessionList', () => {
     getSessions.mockReset()
     profileScope.profiles = []
     profileScope.setProfile.mockReset()
+    runControl.pauseSession.mockClear()
+    runControl.resumeSession.mockClear()
     window.localStorage?.clear()
     Object.defineProperty(document, 'visibilityState', {
       configurable: true,
@@ -359,5 +372,53 @@ describe('ChatSessionList', () => {
       row?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
     })
     expect(container.querySelector('[data-testid="search"]')?.textContent).toContain('resume=tim-1')
+  })
+
+  it('shows a running dot on the cluster header and pauses without navigating', async () => {
+    getSessions.mockResolvedValue({
+      sessions: [
+        {
+          ...session('finish', 'VPIM PR #591 Finish'),
+          cluster_key: 'pr:591',
+          cluster_title: 'PR #591',
+          profile: 'tim',
+          run_state: 'running'
+        },
+        {
+          ...session('review', 'VPIM PR #591 Dev-Review'),
+          cluster_key: 'pr:591',
+          cluster_title: 'PR #591',
+          profile: 'devin',
+          run_state: 'idle'
+        }
+      ],
+      total: 2,
+      limit: 30,
+      offset: 0
+    })
+
+    await act(async () => {
+      root.render(
+        <MemoryRouter>
+          <ChatSessionList activeSessionId={null} />
+        </MemoryRouter>
+      )
+    })
+
+    expect(container.querySelector('[aria-label="Running"]')).toBeTruthy()
+
+    const cluster = Array.from(container.querySelectorAll('button')).find((button) =>
+      button.textContent?.includes('PR #591')
+    )
+    await act(async () => {
+      cluster?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    })
+
+    const pause = container.querySelector('[aria-label="Pause"]') as HTMLButtonElement | null
+    expect(pause).toBeTruthy()
+    await act(async () => {
+      pause?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    })
+    expect(runControl.pauseSession).toHaveBeenCalledWith('finish', 'tim')
   })
 })

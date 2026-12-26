@@ -228,6 +228,10 @@ export interface Translations {
     clusterSessions?: string;
     expandCluster?: string;
     collapseCluster?: string;
+    pauseSession?: string;
+    resumeSession?: string;
+    sessionRunning?: string;
+    sessionPaused?: string;
     deleteSession: string;
     confirmDeleteTitle: string;
     confirmDeleteMessage: string;

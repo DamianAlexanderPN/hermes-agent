@@ -217,6 +217,9 @@ def _get_sessions_all_profiles(
     if not full:
         _strip_session_list_rows(window)
     annotate_session_clusters(window)
+    from hermes_cli.session_run_control import annotate_run_states, probe_running_ids
+    homes = {name: Path(home) for name, home in _profile_targets("GET /api/sessions")}
+    annotate_run_states(window, homes_by_profile=homes, running_by_profile=probe_running_ids(homes))
     return {"sessions": window, "total": total, "limit": limit, "offset": offset, "storage": storage}
 
 
@@ -336,6 +339,10 @@ def get_sessions(
                 _strip_session_list_rows(sessions)
             from hermes_cli.session_clusters import annotate_session_clusters
             annotate_session_clusters(sessions)
+            from hermes_cli.session_run_control import annotate_run_states, probe_running_ids
+            homes = {row_profile: Path(home)}
+            annotate_run_states(
+                sessions, homes_by_profile=homes, running_by_profile=probe_running_ids(homes))
             # ``storage`` tells an empty page apart from an unreadable store (#72046); same
             # ``{profile: "corrupt"}`` shape as the /api/profiles/sessions* lists.
             health = storage_health(profile_scope(home=home))
@@ -684,6 +691,51 @@ async def get_session_stats(profile: Optional[str] = None):
         return out
 
     return await asyncio.to_thread(_with_db, profile, _stats, read_only=True)
+
+
+def _session_home_for_control(profile: Optional[str], session_id: str) -> tuple[str, Path]:
+    """Resolve the profile home that owns *session_id* for pause/resume."""
+    if _wants_all_profiles(profile) or not profile:
+        from hermes_cli.web_routers.profiles import _profile_targets
+        for name, home in _profile_targets("POST /api/sessions/pause"):
+            db_path = Path(home) / "state.db"
+            if not db_path.exists():
+                continue
+            store = None
+            try:
+                from hermes_cli.web_server_sessions import _open_session_db_at_path
+                store = _open_session_db_at_path(db_path, read_only=True)
+                if store.sessions.get(session_id) is not None:
+                    return name, Path(home)
+            except Exception:  # health: allow BLE001 -- a missing profile store is skipped while locating the owner
+                _log.debug("pause owner lookup failed for %s", name, exc_info=True)
+            finally:
+                if store is not None:
+                    store.close()
+        raise HTTPException(status_code=404, detail=_NOT_FOUND)
+    name, home = _cron_profile_home(profile)
+    return name, Path(home)
+
+
+@manage_router.post("/api/sessions/{session_id}/pause")
+async def pause_session_endpoint(session_id: str, profile: Optional[str] = None):
+    """Hold *session_id*: interrupt a live turn and refuse further turns until resume."""
+    from hermes_cli.session_run_control import interrupt_running_session, set_session_paused
+
+    _name, home = _session_home_for_control(profile, session_id)
+    set_session_paused(home, session_id, True)
+    interrupted = await interrupt_running_session(home, session_id)
+    return {"ok": True, "session_id": session_id, "run_state": "paused", "interrupted": interrupted}
+
+
+@manage_router.post("/api/sessions/{session_id}/resume")
+async def resume_session_endpoint(session_id: str, profile: Optional[str] = None):
+    """Lift a sidebar pause so the session can accept turns again."""
+    from hermes_cli.session_run_control import set_session_paused
+
+    _name, home = _session_home_for_control(profile, session_id)
+    set_session_paused(home, session_id, False)
+    return {"ok": True, "session_id": session_id, "run_state": "idle"}
 
 
 @manage_router.get("/api/sessions/{session_id}")

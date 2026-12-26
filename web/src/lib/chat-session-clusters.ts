@@ -1,8 +1,11 @@
 import type { SessionInfo } from "@/lib/api";
 
+export type SessionRunState = "running" | "paused" | "idle";
+
 export type SidebarSession = SessionInfo & {
   cluster_key?: string | null;
   cluster_title?: string | null;
+  run_state?: SessionRunState | null;
 };
 
 export type SessionListEntry =
@@ -14,6 +17,7 @@ export type SessionListEntry =
       sessions: SidebarSession[];
       lastActive: number;
       profiles: string[];
+      runState: SessionRunState;
     };
 
 /** Group consecutive-or-scattered rows that share a backend ``cluster_key``.
@@ -41,6 +45,11 @@ export function groupSessionsForSidebar(sessions: SidebarSession[]): SessionList
     const profiles = [
       ...new Set(members.map((row) => row.profile).filter((name): name is string => !!name)),
     ];
+    const runState: SessionRunState = members.some((row) => row.run_state === "running")
+      ? "running"
+      : members.some((row) => row.run_state === "paused")
+        ? "paused"
+        : "idle";
     entries.push({
       kind: "cluster",
       key,
@@ -48,6 +57,7 @@ export function groupSessionsForSidebar(sessions: SidebarSession[]): SessionList
       sessions: members,
       lastActive: Math.max(...members.map((row) => row.last_active || row.started_at || 0)),
       profiles,
+      runState,
     });
   }
   return entries;

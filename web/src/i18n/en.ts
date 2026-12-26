@@ -212,6 +212,10 @@ export const en: Translations = {
     clusterSessions: "{count} sessions",
     expandCluster: "Expand cluster",
     collapseCluster: "Collapse cluster",
+    pauseSession: "Pause",
+    resumeSession: "Resume",
+    sessionRunning: "Running",
+    sessionPaused: "Paused",
     deleteSession: "Delete session",
     confirmDeleteTitle: "Delete session?",
     confirmDeleteMessage:

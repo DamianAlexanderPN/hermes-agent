@@ -23,7 +23,7 @@
 import { Button } from "@nous-research/ui/ui/components/button";
 import { ListItem } from "@nous-research/ui/ui/components/list-item";
 import { Spinner } from "@nous-research/ui/ui/components/spinner";
-import { AlertCircle, ChevronDown, ChevronRight, MessageSquarePlus, RefreshCw } from "lucide-react";
+import { AlertCircle, ChevronDown, ChevronRight, MessageSquarePlus, Pause, Play, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router";
 
@@ -39,6 +39,7 @@ import {
   writeSessionListScope,
   type SidebarSession,
 } from "@/lib/chat-session-clusters";
+import { pauseSession, resumeSession } from "@/lib/session-run-control";
 import { cn, timeAgo } from "@/lib/utils";
 
 const SESSION_LIMIT = 30;
@@ -231,15 +232,49 @@ export function ChatSessionList({
   );
   const activeClusterKey = sessions?.find((row) => row.id === activeSessionId)?.cluster_key?.trim() || "";
 
+  const controlRun = async (session: SidebarSession, action: "pause" | "resume") => {
+    const profile = session.profile || undefined;
+    try {
+      if (action === "pause") await pauseSession(session.id, profile);
+      else await resumeSession(session.id, profile);
+      reload();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "failed to update session");
+    }
+  };
+
+  const renderRunDot = (state: SidebarSession["run_state"]) => {
+    if (state === "running") {
+      return (
+        <span
+          className="inline-block h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-emerald-400"
+          title={t.sessions.sessionRunning ?? "Running"}
+          aria-label={t.sessions.sessionRunning ?? "Running"}
+        />
+      );
+    }
+    if (state === "paused") {
+      return (
+        <span
+          className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-amber-400/80"
+          title={t.sessions.sessionPaused ?? "Paused"}
+          aria-label={t.sessions.sessionPaused ?? "Paused"}
+        />
+      );
+    }
+    return null;
+  };
+
   const renderSessionRow = (s: SidebarSession, nested = false) => {
     const isActive = s.id === activeSessionId;
+    const canControl = s.run_state === "running" || s.run_state === "paused";
     return (
+      <div key={`${s.profile ?? ""}:${s.id}`} className="group flex items-stretch gap-0.5">
       <ListItem
-        key={`${s.profile ?? ""}:${s.id}`}
         onClick={() => pick(s)}
         aria-current={isActive ? "true" : undefined}
         className={cn(
-          "flex-col items-start gap-0.5 rounded px-2 py-1.5",
+          "min-w-0 flex-1 flex-col items-start gap-0.5 rounded px-2 py-1.5",
           "normal-case tracking-normal",
           nested && "pl-5",
           isActive
@@ -248,6 +283,7 @@ export function ChatSessionList({
         )}
       >
         <span className="flex w-full min-w-0 items-center gap-1.5">
+          {renderRunDot(s.run_state)}
           <span className="min-w-0 flex-1 truncate text-sm font-medium">
             {rowLabel(s, t.sessions.untitledSession)}
           </span>
@@ -273,6 +309,30 @@ export function ChatSessionList({
           )}
         </span>
       </ListItem>
+      {canControl && (
+        <button
+          type="button"
+          className="shrink-0 self-center rounded px-1 py-1 text-text-tertiary opacity-0 hover:text-foreground group-hover:opacity-100 focus:opacity-100"
+          aria-label={
+            s.run_state === "paused"
+              ? (t.sessions.resumeSession ?? "Resume")
+              : (t.sessions.pauseSession ?? "Pause")
+          }
+          title={
+            s.run_state === "paused"
+              ? (t.sessions.resumeSession ?? "Resume")
+              : (t.sessions.pauseSession ?? "Pause")
+          }
+          onClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            void controlRun(s, s.run_state === "paused" ? "resume" : "pause");
+          }}
+        >
+          {s.run_state === "paused" ? <Play className="size-3.5" /> : <Pause className="size-3.5" />}
+        </button>
+      )}
+      </div>
     );
   };
 
@@ -330,6 +390,7 @@ export function ChatSessionList({
                   ) : (
                     <ChevronRight className="size-3.5 shrink-0" />
                   )}
+                  {renderRunDot(entry.runState)}
                   <span className="min-w-0 flex-1 truncate text-sm font-medium">
                     {entry.title}
                   </span>

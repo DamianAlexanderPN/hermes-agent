@@ -155,6 +155,10 @@ export const de: Translations = {
     clusterSessions: "{count} Sitzungen",
     expandCluster: "Gruppe ausklappen",
     collapseCluster: "Gruppe einklappen",
+    pauseSession: "Pausieren",
+    resumeSession: "Fortsetzen",
+    sessionRunning: "Läuft",
+    sessionPaused: "Pausiert",
     deleteSession: "Sitzung löschen",
     confirmDeleteTitle: "Sitzung löschen?",
     confirmDeleteMessage:

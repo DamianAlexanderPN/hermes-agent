@@ -82,3 +82,27 @@ def test_profile_all_clusters_shared_pr_titles(client, profiles_on_disk):
     assert len(clustered) == 2
     assert clustered[0]["cluster_key"] == clustered[1]["cluster_key"] == "pr:591"
     assert clustered[0]["cluster_title"] == "PR #591"
+    assert all(row.get("run_state") in {"idle", "running", "paused"} for row in payload["sessions"])
+
+
+def test_pause_and_resume_round_trip(client, profiles_on_disk):
+    _seed(profiles_on_disk["tim"], "tim-live", "Tim live work")
+
+    paused = client.post("/api/sessions/tim-live/pause", params={"profile": "tim"})
+    assert paused.status_code == 200
+    assert paused.json()["run_state"] == "paused"
+
+    listed = client.get(
+        "/api/sessions", params={"limit": 20, "order": "recent", "profile": "all"}
+    ).json()
+    row = next(item for item in listed["sessions"] if item["id"] == "tim-live")
+    assert row["run_state"] == "paused"
+    assert row["profile"] == "tim"
+
+    resumed = client.post("/api/sessions/tim-live/resume", params={"profile": "tim"})
+    assert resumed.status_code == 200
+    listed = client.get(
+        "/api/sessions", params={"limit": 20, "order": "recent", "profile": "tim"}
+    ).json()
+    row = next(item for item in listed["sessions"] if item["id"] == "tim-live")
+    assert row["run_state"] == "idle"
