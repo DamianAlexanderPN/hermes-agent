@@ -217,9 +217,9 @@ def _get_sessions_all_profiles(
     if not full:
         _strip_session_list_rows(window)
     annotate_session_clusters(window)
-    from hermes_cli.session_run_control import annotate_run_states, probe_running_ids
+    from hermes_cli.session_run_control import annotate_run_states, collect_running_by_profile
     homes = {name: Path(home) for name, home in _profile_targets("GET /api/sessions")}
-    annotate_run_states(window, homes_by_profile=homes, running_by_profile=probe_running_ids(homes))
+    annotate_run_states(window, homes_by_profile=homes, running_by_profile=collect_running_by_profile(window, homes))
     return {"sessions": window, "total": total, "limit": limit, "offset": offset, "storage": storage}
 
 
@@ -339,10 +339,11 @@ def get_sessions(
                 _strip_session_list_rows(sessions)
             from hermes_cli.session_clusters import annotate_session_clusters
             annotate_session_clusters(sessions)
-            from hermes_cli.session_run_control import annotate_run_states, probe_running_ids
+            from hermes_cli.session_run_control import annotate_run_states, collect_running_by_profile
             homes = {row_profile: Path(home)}
             annotate_run_states(
-                sessions, homes_by_profile=homes, running_by_profile=probe_running_ids(homes))
+                sessions, homes_by_profile=homes,
+                running_by_profile=collect_running_by_profile(sessions, homes))
             # ``storage`` tells an empty page apart from an unreadable store (#72046); same
             # ``{profile: "corrupt"}`` shape as the /api/profiles/sessions* lists.
             health = storage_health(profile_scope(home=home))

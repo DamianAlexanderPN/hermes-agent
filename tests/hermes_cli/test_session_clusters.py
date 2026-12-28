@@ -14,6 +14,7 @@ def _session(session_id, title, **extra):
 def test_extract_pr_number_from_common_titles():
     assert extract_pr_number("VPIM PR #591 Finish: slice") == "591"
     assert extract_pr_number("review #589") == "589"
+    assert extract_pr_number("https://github.com/org/repo/pull/592") == "592"
     assert extract_pr_number("no pull request here") is None
 
 
@@ -72,6 +73,96 @@ def test_kanban_connected_component_beats_pr_fallback(tmp_path, monkeypatch):
     assert rows[0]["cluster_key"] == f"kanban:{parent}"
     assert "Shopware Slice 1" in rows[0]["cluster_title"]
     assert "cluster_key" not in rows[2]
+
+
+def _init_kanban(tmp_path, monkeypatch):
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(home))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    from hermes_cli import kanban_db as kb
+
+    kb.init_db()
+    return home, kb
+
+
+def test_same_pr_sessions_across_kanban_cards_share_one_cluster(tmp_path, monkeypatch):
+    """PR #592 sessions stay one cluster even when each card is its own Kanban task."""
+    home, kb = _init_kanban(tmp_path, monkeypatch)
+    from hermes_cli import kanban_db_connect as kbc
+
+    with kbc.connect_closing() as conn:
+        kb.create_task(
+            conn,
+            title="Dev-Re-Check PR #592",
+            body="Re-check https://github.com/org/repo/pull/592",
+            session_id="devin-recheck",
+            assignee="devin",
+        )
+        kb.create_task(
+            conn,
+            title="Security-Re-Check",
+            body="Security pass for PR #592",
+            session_id="steven-recheck",
+            assignee="steven",
+        )
+        kb.create_task(
+            conn,
+            title="Re-Review PR #592",
+            session_id="devin-rereview",
+            assignee="devin",
+        )
+        kb.create_task(
+            conn,
+            title="Security-Review",
+            body="See /pull/592",
+            session_id="steven-review",
+            assignee="steven",
+        )
+        parent = kb.create_task(conn, title="Dev-Review PR #592: Shopware", session_id="devin-review")
+        child = kb.create_task(conn, title="Dev-Review follow-up", parents=(parent,), session_id="devin-review-2")
+        conn.execute("UPDATE tasks SET session_id = ? WHERE id = ?", ("devin-review-2", child))
+
+    rows = [
+        _session("devin-recheck", "Dev-Re-Check PR #592", profile="devin"),
+        _session("steven-recheck", "Security-Re-Check", profile="steven"),
+        _session("devin-rereview", "Re-Review PR #592", profile="devin"),
+        _session("steven-review", "Security-Review", profile="steven"),
+        _session("devin-review", "Dev-Review PR #592: Shopware", profile="devin"),
+        _session("devin-review-2", "Dev-Review follow-up", profile="devin"),
+        _session("other", "unrelated chat"),
+    ]
+    annotate_session_clusters(rows, kanban_paths=[home / "kanban.db"])
+    keys = {row["id"]: row.get("cluster_key") for row in rows}
+    assert keys["devin-recheck"] == keys["steven-recheck"] == keys["devin-rereview"]
+    assert keys["devin-recheck"] == keys["steven-review"] == keys["devin-review"] == keys["devin-review-2"]
+    assert keys["devin-recheck"] == "pr:592"
+    assert rows[0]["cluster_title"].startswith("PR #592")
+    assert "cluster_key" not in rows[-1]
+
+
+def test_kanban_component_joins_pr_cluster_when_sibling_mentions_pr(tmp_path, monkeypatch):
+    home, kb = _init_kanban(tmp_path, monkeypatch)
+    from hermes_cli import kanban_db_connect as kbc
+
+    with kbc.connect_closing() as conn:
+        parent = kb.create_task(conn, title="Implement slice", session_id="impl")
+        child = kb.create_task(
+            conn,
+            title="Review notes",
+            body="Opened as PR #592",
+            parents=(parent,),
+        )
+        conn.execute("UPDATE tasks SET session_id = ? WHERE id = ?", ("review", child))
+
+    rows = [
+        _session("impl", "implementing"),
+        _session("review", "reviewing"),
+        _session("chat", "please look at #592"),
+    ]
+    annotate_session_clusters(rows, kanban_paths=[home / "kanban.db"])
+    assert rows[0]["cluster_key"] == rows[1]["cluster_key"] == rows[2]["cluster_key"] == "pr:592"
 
 
 def test_kanban_workspace_cwd_links_worker_session(tmp_path, monkeypatch):
