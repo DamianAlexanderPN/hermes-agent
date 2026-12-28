@@ -2,13 +2,17 @@
 
 A cluster groups sessions that belong to the same logical task or slice:
 
-1. Kanban ``task_links`` connected component, when a session is linked to a task
-   (originating ``tasks.session_id``, workspace cwd, or task id in cwd/title).
-2. Shared pull-request number parsed from the session title (``PR #591`` / ``#591``).
+1. Shared pull-request number parsed from the session title/metadata and from a
+   linked Kanban task's title, body, comments, or ``/pull/N`` URL. Sessions on
+   the same Kanban component join that PR when any member names it.
+2. Kanban ``task_links`` connected component, when a session is linked to a task
+   (originating ``tasks.session_id``, workspace cwd, or task id in cwd/title)
+   and no PR number is known.
 3. Shared non-default git branch.
 
 Singleton keys are dropped so the sidebar still renders those rows as ordinary
-sessions. Missing or unreadable ``kanban.db`` files skip step 1 and fall through.
+sessions. Missing or unreadable ``kanban.db`` files skip Kanban matching and
+fall through.
 """
 
 from __future__ import annotations
@@ -21,9 +25,10 @@ from typing import Any, Iterable, Optional
 
 _log = logging.getLogger(__name__)
 
-_PR_RE = re.compile(r"(?:PR\s*)?#(\d+)\b", re.IGNORECASE)
+_PR_RE = re.compile(r"(?:PR\s*)?#(\d+)\b|/pull/(\d+)\b", re.IGNORECASE)
 _DEFAULT_BRANCHES = frozenset({"main", "master", "develop", "dev", "trunk"})
 _TASK_ID_RE = re.compile(r"\bt_[0-9a-f]{8}\b", re.IGNORECASE)
+_SESSION_PR_FIELDS = ("title", "preview", "cwd", "git_branch")
 
 
 class _UnionFind:
@@ -65,6 +70,12 @@ def _kanban_db_paths() -> list[Path]:
     return [path for path in paths if path.is_file()]
 
 
+def _task_text(task: dict[str, Any]) -> str:
+    parts = [str(task.get("title") or ""), str(task.get("body") or "")]
+    parts.extend(str(item) for item in task.get("comments") or ())
+    return "\n".join(part for part in parts if part)
+
+
 def _read_kanban_graph(paths: Iterable[Path]) -> tuple[dict[str, dict[str, Any]], _UnionFind]:
     tasks: dict[str, dict[str, Any]] = {}
     graph = _UnionFind()
@@ -76,7 +87,7 @@ def _read_kanban_graph(paths: Iterable[Path]) -> tuple[dict[str, dict[str, Any]]
             conn = connect_tracked(path, isolation_level=None)
             conn.row_factory = sqlite3.Row
             for row in conn.execute(
-                "SELECT id, title, session_id, workspace_path, branch_name, created_at FROM tasks"
+                "SELECT id, title, body, session_id, workspace_path, branch_name, created_at FROM tasks"
             ):
                 task_id = str(row["id"] or "")
                 if not task_id:
@@ -85,11 +96,13 @@ def _read_kanban_graph(paths: Iterable[Path]) -> tuple[dict[str, dict[str, Any]]
                 tasks[task_id] = {
                     "id": task_id,
                     "title": str(row["title"] or ""),
+                    "body": str(row["body"] or ""),
                     "session_id": str(row["session_id"] or "") or None,
                     "workspace_path": str(row["workspace_path"] or "") or None,
                     "branch_name": str(row["branch_name"] or "") or None,
                     "created_at": int(row["created_at"] or 0),
                     "parents": [],
+                    "comments": [],
                 }
             for row in conn.execute("SELECT parent_id, child_id FROM task_links"):
                 parent_id, child_id = str(row["parent_id"] or ""), str(row["child_id"] or "")
@@ -97,6 +110,14 @@ def _read_kanban_graph(paths: Iterable[Path]) -> tuple[dict[str, dict[str, Any]]
                     graph.union(parent_id, child_id)
                     if child_id in tasks:
                         tasks[child_id]["parents"].append(parent_id)
+            try:
+                comment_rows = conn.execute("SELECT task_id, body FROM task_comments")
+            except sqlite3.Error:
+                comment_rows = ()
+            for row in comment_rows:
+                task_id = str(row["task_id"] or "")
+                if task_id in tasks and row["body"]:
+                    tasks[task_id]["comments"].append(str(row["body"]))
         except Exception:  # health: allow BLE001 -- a missing/unreadable board must not fail the session list
             _log.debug("kanban cluster graph skipped for %s", path, exc_info=True)
         finally:
@@ -138,9 +159,40 @@ def _match_task(row: dict[str, Any], tasks: dict[str, dict[str, Any]]) -> Option
     return None
 
 
-def extract_pr_number(title: Optional[str]) -> Optional[str]:
-    match = _PR_RE.search(title or "")
-    return match.group(1) if match else None
+def extract_pr_number(text: Optional[str]) -> Optional[str]:
+    match = _PR_RE.search(text or "")
+    if match is None:
+        return None
+    return match.group(1) or match.group(2)
+
+
+def _first_pr(texts: Iterable[Optional[str]]) -> Optional[str]:
+    for text in texts:
+        pr = extract_pr_number(text)
+        if pr:
+            return pr
+    return None
+
+
+def _session_pr(row: dict[str, Any]) -> Optional[str]:
+    blobs = [row.get(field) for field in _SESSION_PR_FIELDS]
+    for key in ("metadata", "model_config"):
+        value = row.get(key)
+        if isinstance(value, dict):
+            blobs.extend(str(item) for item in value.values() if item is not None)
+        elif value:
+            blobs.append(str(value))
+    return _first_pr(blobs)
+
+
+def _component_tasks(task_id: str, tasks: dict[str, dict[str, Any]], graph: _UnionFind) -> list[dict[str, Any]]:
+    component = graph.find(task_id)
+    return [task for task in tasks.values() if graph.find(task["id"]) == component]
+
+
+def _component_pr(task: dict[str, Any], tasks: dict[str, dict[str, Any]], graph: _UnionFind) -> Optional[str]:
+    found = {pr for member in _component_tasks(task["id"], tasks, graph) if (pr := extract_pr_number(_task_text(member)))}
+    return next(iter(found)) if len(found) == 1 else None
 
 
 def _feature_branch(row: dict[str, Any], task: Optional[dict[str, Any]]) -> Optional[str]:
@@ -154,8 +206,8 @@ def _feature_branch(row: dict[str, Any], task: Optional[dict[str, Any]]) -> Opti
 def _component_root_id(task_id: str, tasks: dict[str, dict[str, Any]], graph: _UnionFind) -> str:
     """Pick a stable representative: a component task with no in-component parent,
     then oldest ``created_at``, then smallest id."""
+    members = _component_tasks(task_id, tasks, graph)
     component = graph.find(task_id)
-    members = [task for task in tasks.values() if graph.find(task["id"]) == component]
     roots = [
         task for task in members
         if not any(graph.find(parent) == component for parent in task.get("parents") or ())
@@ -189,26 +241,40 @@ def annotate_session_clusters(
     """
     paths = list(kanban_paths) if kanban_paths is not None else _kanban_db_paths()
     tasks, graph = _read_kanban_graph(paths)
-    assigned: list[tuple[Optional[str], Optional[str]]] = []
-    members_by_key: dict[str, list[dict[str, Any]]] = {}
+    matched: list[Optional[dict[str, Any]]] = []
+    session_prs: list[Optional[str]] = []
+    component_prs: dict[str, set[str]] = {}
 
     for row in sessions:
         task = _match_task(row, tasks) if tasks else None
+        pr = _session_pr(row)
+        if pr is None and task is not None:
+            pr = _component_pr(task, tasks, graph) or extract_pr_number(_task_text(task))
+        matched.append(task)
+        session_prs.append(pr)
+        if task is not None and pr:
+            component_prs.setdefault(graph.find(task["id"]), set()).add(pr)
+
+    assigned: list[tuple[Optional[str], Optional[str]]] = []
+    members_by_key: dict[str, list[dict[str, Any]]] = {}
+    for row, task, pr in zip(sessions, matched, session_prs):
+        if pr is None and task is not None:
+            shared = component_prs.get(graph.find(task["id"]), set())
+            if len(shared) == 1:
+                pr = next(iter(shared))
         key: Optional[str] = None
         title: Optional[str] = None
-        if task is not None:
+        if pr:
+            key = f"pr:{pr}"
+            title = f"PR #{pr}"
+        elif task is not None:
             root_id = _component_root_id(task["id"], tasks, graph)
             key = f"kanban:{root_id}"
         else:
-            pr = extract_pr_number(row.get("title"))
-            if pr:
-                key = f"pr:{pr}"
-                title = f"PR #{pr}"
-            else:
-                branch = _feature_branch(row, None)
-                if branch:
-                    key = f"branch:{branch}"
-                    title = branch
+            branch = _feature_branch(row, None)
+            if branch:
+                key = f"branch:{branch}"
+                title = branch
         assigned.append((key, title))
         if key:
             members_by_key.setdefault(key, []).append(row)
