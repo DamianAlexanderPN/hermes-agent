@@ -144,6 +144,85 @@ def _is_active(row: dict, now: float) -> bool:
         and (now - row.get("last_active", row.get("started_at", 0))) < _ACTIVE_WINDOW_S)
 
 
+def _wants_all_profiles(profile: Optional[str]) -> bool:
+    return (profile or "").strip().lower() == "all"
+
+
+def _stamp_session_rows(sessions: list, row_profile: str, now: float) -> None:
+    for s in sessions:
+        s["is_active"] = _is_active(s, now)
+        s["profile"] = row_profile
+        s["is_default_profile"] = row_profile == "default"
+        s["archived"] = bool(s.get("archived"))
+        s["pinned"] = bool(s.get("pinned"))
+
+
+def _listing_scope_for_home(
+    home, *, source, sources, exclude_sources, cwd_prefix, min_messages, archived,
+) -> dict:
+    source_list = _csv(sources)
+    include_subagents, exclude_list = subagent_listing_scope(
+        home, source=source or None, sources=source_list or None,
+        exclude_sources=_csv(exclude_sources) or None)
+    return dict(
+        source=source or None, sources=source_list or None,
+        exclude_sources=exclude_list or None, cwd_prefix=(cwd_prefix or None),
+        min_message_count=max(0, min_messages), include_archived=archived == "include",
+        archived_only=archived == "only", include_subagents=include_subagents)
+
+
+def _get_sessions_all_profiles(
+    *, limit: int, offset: int, min_messages: int, archived: str, order: str,
+    source: str | None, sources: str | None, exclude_sources: str | None,
+    cwd_prefix: str | None, full: bool,
+):
+    """Merge session rows from every served profile, newest activity first when requested."""
+    from hermes_cli.session_clusters import annotate_session_clusters
+    from hermes_cli.web_routers.profiles import _profile_targets
+    from hermes_cli.web_server_sessions import _open_session_db_at_path
+
+    per_profile = limit + offset
+    merged: list = []
+    total = 0
+    storage: dict[str, str] = {}
+    now = time.time()
+    for name, home in _profile_targets("GET /api/sessions"):
+        db_path = Path(home) / "state.db"
+        if not db_path.exists():
+            continue
+        store = None
+        try:
+            store = _open_session_db_at_path(db_path, read_only=True)
+            scope = _listing_scope_for_home(
+                home, source=source, sources=sources, exclude_sources=exclude_sources,
+                cwd_prefix=cwd_prefix, min_messages=min_messages, archived=archived)
+            rows = _session_rows(
+                store, limit=per_profile, offset=0, order_by_last_active=order == "recent",
+                compact_rows=not full, include_pinned=True, **scope)
+            total += store.sessions.count_sessions(
+                SessionCountQuery(**_listing_filters(**scope), exclude_children=True))
+            _stamp_session_rows(rows, name, now)
+            merged.extend(rows)
+            health = storage_health(profile_scope(home=home))
+            if health.storage_state() is StorageState.CORRUPT:
+                storage[name] = StorageState.CORRUPT.value
+        except Exception:  # health: allow BLE001 -- one profile's store must not empty the cross-profile sidebar
+            _log.exception("GET /api/sessions profile=%s failed", name)
+        finally:
+            if store is not None:
+                store.close()
+    sort_key = "last_active" if order == "recent" else "started_at"
+    merged.sort(key=lambda s: s.get(sort_key) or s.get("started_at") or 0, reverse=True)
+    window = merged[offset:offset + limit]
+    if not full:
+        _strip_session_list_rows(window)
+    annotate_session_clusters(window)
+    from hermes_cli.session_run_control import annotate_run_states, probe_running_ids
+    homes = {name: Path(home) for name, home in _profile_targets("GET /api/sessions")}
+    annotate_run_states(window, homes_by_profile=homes, running_by_profile=probe_running_ids(homes))
+    return {"sessions": window, "total": total, "limit": limit, "offset": offset, "storage": storage}
+
+
 @contextlib.contextmanager
 def _profile_store(profile: Optional[str], *, read_only: bool):
     """The profile's storage interface handle (a reader when ``read_only``), closed on exit."""
@@ -213,31 +292,35 @@ def get_sessions(
     ``order=recent`` sorts by latest activity across the compression chain, so
     a long-running chat stays on page one after it auto-compresses onto a fresh
     id.  Rows omit ``system_prompt`` / ``model_config`` unless ``full=1``.
+    ``profile=all`` merges every served profile and stamps each row with its
+    owning ``profile``; single-profile requests stay backwards-compatible.
     """
     if archived not in ("exclude", "only", "include"):
         raise HTTPException(
             status_code=400, detail="archived must be one of: exclude, only, include")
     if order not in ("created", "recent"):
         raise HTTPException(status_code=400, detail="order must be one of: created, recent")
+    if _wants_all_profiles(profile):
+        try:
+            return _get_sessions_all_profiles(
+                limit=limit, offset=offset, min_messages=min_messages, archived=archived,
+                order=order, source=source, sources=sources, exclude_sources=exclude_sources,
+                cwd_prefix=cwd_prefix, full=full)
+        except HTTPException:
+            raise
+        except Exception:  # health: allow BLE001 -- same 500 envelope as the single-profile listing below
+            _log.exception("GET /api/sessions profile=all failed")
+            raise HTTPException(status_code=500, detail="Internal server error")
     profile_name = _cron_profile_home(profile)[0] if profile else None
     try:
         store = _open_session_db_for_profile(profile, read_only=True)
         try:
             home = _session_db_path_for_profile(profile).parent
-            min_message_count = max(0, min_messages)
-            archived_only = archived == "only"
-            include_archived = archived == "include"
             # Source scoping: the desktop splits recents (exclude=cron) from
             # the cron-jobs section (source=cron) into two independent lists.
-            source_list = _csv(sources)
-            include_subagents, exclude_list = subagent_listing_scope(
-                home, source=source or None, sources=source_list or None,
-                exclude_sources=_csv(exclude_sources) or None)
-            scope = dict(
-                source=source or None, sources=source_list or None,
-                exclude_sources=exclude_list or None, cwd_prefix=(cwd_prefix or None),
-                min_message_count=min_message_count, include_archived=include_archived,
-                archived_only=archived_only, include_subagents=include_subagents)
+            scope = _listing_scope_for_home(
+                home, source=source, sources=sources, exclude_sources=exclude_sources,
+                cwd_prefix=cwd_prefix, min_messages=min_messages, archived=archived)
             sessions = _session_rows(
                 store,
                 limit=limit,
@@ -251,15 +334,15 @@ def get_sessions(
             total = store.sessions.count_sessions(SessionCountQuery(**_listing_filters(**scope), exclude_children=True))
             now = time.time()
             row_profile = profile_name or _cron_default_profile()
-            for s in sessions:
-                s["is_active"] = _is_active(s, now)
-                s["profile"] = row_profile
-                s["is_default_profile"] = row_profile == "default"
-                # SQLite stores the flags as 0/1; expose real JSON booleans.
-                s["archived"] = bool(s.get("archived"))
-                s["pinned"] = bool(s.get("pinned"))
+            _stamp_session_rows(sessions, row_profile, now)
             if not full:
                 _strip_session_list_rows(sessions)
+            from hermes_cli.session_clusters import annotate_session_clusters
+            annotate_session_clusters(sessions)
+            from hermes_cli.session_run_control import annotate_run_states, probe_running_ids
+            homes = {row_profile: Path(home)}
+            annotate_run_states(
+                sessions, homes_by_profile=homes, running_by_profile=probe_running_ids(homes))
             # ``storage`` tells an empty page apart from an unreadable store (#72046); same
             # ``{profile: "corrupt"}`` shape as the /api/profiles/sessions* lists.
             health = storage_health(profile_scope(home=home))
@@ -608,6 +691,51 @@ async def get_session_stats(profile: Optional[str] = None):
         return out
 
     return await asyncio.to_thread(_with_db, profile, _stats, read_only=True)
+
+
+def _session_home_for_control(profile: Optional[str], session_id: str) -> tuple[str, Path]:
+    """Resolve the profile home that owns *session_id* for pause/resume."""
+    if _wants_all_profiles(profile) or not profile:
+        from hermes_cli.web_routers.profiles import _profile_targets
+        for name, home in _profile_targets("POST /api/sessions/pause"):
+            db_path = Path(home) / "state.db"
+            if not db_path.exists():
+                continue
+            store = None
+            try:
+                from hermes_cli.web_server_sessions import _open_session_db_at_path
+                store = _open_session_db_at_path(db_path, read_only=True)
+                if store.sessions.get(session_id) is not None:
+                    return name, Path(home)
+            except Exception:  # health: allow BLE001 -- a missing profile store is skipped while locating the owner
+                _log.debug("pause owner lookup failed for %s", name, exc_info=True)
+            finally:
+                if store is not None:
+                    store.close()
+        raise HTTPException(status_code=404, detail=_NOT_FOUND)
+    name, home = _cron_profile_home(profile)
+    return name, Path(home)
+
+
+@manage_router.post("/api/sessions/{session_id}/pause")
+async def pause_session_endpoint(session_id: str, profile: Optional[str] = None):
+    """Hold *session_id*: interrupt a live turn and refuse further turns until resume."""
+    from hermes_cli.session_run_control import interrupt_running_session, set_session_paused
+
+    _name, home = _session_home_for_control(profile, session_id)
+    set_session_paused(home, session_id, True)
+    interrupted = await interrupt_running_session(home, session_id)
+    return {"ok": True, "session_id": session_id, "run_state": "paused", "interrupted": interrupted}
+
+
+@manage_router.post("/api/sessions/{session_id}/resume")
+async def resume_session_endpoint(session_id: str, profile: Optional[str] = None):
+    """Lift a sidebar pause so the session can accept turns again."""
+    from hermes_cli.session_run_control import set_session_paused
+
+    _name, home = _session_home_for_control(profile, session_id)
+    set_session_paused(home, session_id, False)
+    return {"ok": True, "session_id": session_id, "run_state": "idle"}
 
 
 @manage_router.get("/api/sessions/{session_id}")

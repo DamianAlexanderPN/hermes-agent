@@ -2,12 +2,14 @@
  * ChatSessionList — a ChatGPT-style conversation switcher that sits beside
  * the embedded TUI on the dashboard Chat tab.
  *
- * It lists the most recent sessions for the active management profile and
- * lets the user swap between them without leaving the Chat page. Selecting
- * a row sets `/chat?resume=<id>`; ChatPage treats the resume target as part
- * of the PTY identity, so the change tears down the current terminal child
- * and respawns it resuming that conversation (see ChatPage.tsx). The
- * "New session" action clears the resume param, which spawns a fresh PTY.
+ * It lists the most recent sessions for the active management profile, or
+ * across every profile when the compact "All profiles" filter is on.
+ * Selecting a row sets `/chat?resume=<id>`; ChatPage treats the resume
+ * target as part of the PTY identity, so the change tears down the current
+ * terminal child and respawns it resuming that conversation (see ChatPage.tsx).
+ * A row that belongs to another profile also switches the dashboard profile
+ * first. The "New session" action clears the resume param, which spawns a
+ * fresh PTY.
  *
  * Best-effort, like ChatSidebar: a failed fetch surfaces a small inline
  * error with a retry affordance and the terminal pane keeps working.
@@ -21,13 +23,23 @@
 import { Button } from "@nous-research/ui/ui/components/button";
 import { ListItem } from "@nous-research/ui/ui/components/list-item";
 import { Spinner } from "@nous-research/ui/ui/components/spinner";
-import { AlertCircle, MessageSquarePlus, RefreshCw } from "lucide-react";
+import { AlertCircle, ChevronDown, ChevronRight, MessageSquarePlus, Pause, Play, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router";
 
 import { ChatWorkspacePicker } from "@/components/ChatWorkspacePicker";
+import { useProfileScope } from "@/contexts/useProfileScope";
 import { useI18n } from "@/i18n";
-import { api, type SessionInfo } from "@/lib/api";
+import { api } from "@/lib/api";
+import {
+  groupSessionsForSidebar,
+  readSessionListScope,
+  takePendingSessionResume,
+  writePendingSessionResume,
+  writeSessionListScope,
+  type SidebarSession,
+} from "@/lib/chat-session-clusters";
+import { pauseSession, resumeSession } from "@/lib/session-run-control";
 import { cn, timeAgo } from "@/lib/utils";
 
 const SESSION_LIMIT = 30;
@@ -59,12 +71,16 @@ interface ChatSessionListProps {
   onWorkspaceChange?: (cwd: string) => void;
 }
 
-function rowLabel(session: SessionInfo, untitled: string): string {
+function rowLabel(session: SidebarSession, untitled: string): string {
   const title = session.title?.trim();
   if (title && title !== "Untitled") return title;
   const preview = session.preview?.trim();
   if (preview) return preview;
   return untitled;
+}
+
+function fillCount(template: string, count: number): string {
+  return template.replace("{count}", String(count));
 }
 
 export function ChatSessionList({
@@ -78,17 +94,19 @@ export function ChatSessionList({
   onWorkspaceChange,
 }: ChatSessionListProps) {
   const { t } = useI18n();
+  const { currentProfile, profiles, setProfile } = useProfileScope();
   const [, setSearchParams] = useSearchParams();
-  const [sessions, setSessions] = useState<SessionInfo[] | null>(null);
+  const [sessions, setSessions] = useState<SidebarSession[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // Bumped to force a refetch (after switching, on Refresh, on mount).
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [listScope, setListScope] = useState<"all" | "current">(readSessionListScope);
+  const [expandedClusters, setExpandedClusters] = useState<Record<string, boolean>>({});
 
-  // `profile` is read inside the fetch; it's part of the scope key so a
-  // profile switch refetches. The empty-string fallback keeps the dep
-  // stable when no profile is selected (default profile).
-  const scopeKey = profile ?? "";
+  const activeProfile = profile || currentProfile || "default";
+  const showAllProfiles = listScope === "all" && profiles.length > 1;
+  const scopeKey = showAllProfiles ? "all" : (profile ?? "");
 
   // Monotonic request token: only the most recent fetch is allowed to
   // commit state, so a fast profile switch (or Refresh spam) can't land a
@@ -139,23 +157,53 @@ export function ChatSessionList({
     };
   }, [isActive, reload]);
 
-  // Picking a row sets `/chat?resume=<id>`. Re-picking the row already in
-  // the terminal is a no-op (avoids a needless PTY teardown).
+  const switchListScope = useCallback((next: "all" | "current") => {
+    setListScope(next);
+    writeSessionListScope(next);
+  }, []);
+
+  // Picking a row sets `/chat?resume=<id>`. A session owned by another
+  // profile switches the dashboard profile first so the PTY resumes against
+  // that profile's store. Re-picking the row already in the terminal is a
+  // no-op (avoids a needless PTY teardown).
   const pick = useCallback(
-    (id: string) => {
+    (session: SidebarSession) => {
       onPicked?.();
-      if (id === activeSessionId) return;
+      const owner = session.profile || activeProfile;
+      const needsProfileSwitch = !!owner && owner !== activeProfile;
+      if (session.id === activeSessionId && !needsProfileSwitch) return;
+      if (needsProfileSwitch) {
+        // Persist across the remount that a profile switch can cause, then
+        // apply `?resume=` after ProfileProvider rewrites the query string.
+        writePendingSessionResume(session.id);
+        setProfile(owner === currentProfile ? "" : owner);
+        return;
+      }
       setSearchParams(
         (prev) => {
           const next = new URLSearchParams(prev);
-          next.set("resume", id);
+          next.set("resume", session.id);
           return next;
         },
         { replace: false },
       );
     },
-    [activeSessionId, onPicked, setSearchParams],
+    [activeProfile, activeSessionId, currentProfile, onPicked, setProfile, setSearchParams],
   );
+
+  useEffect(() => {
+    const resumeId = takePendingSessionResume();
+    if (!resumeId) return;
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.set("resume", resumeId);
+        return next;
+      },
+      { replace: false },
+    );
+  }, [profile, setSearchParams]);
+
 
   // "New chat" prefers ChatPage's robust handler (clears resume + forces a
   // PTY respawn even from an already-fresh session). Fallback: clear the
@@ -177,6 +225,116 @@ export function ChatSessionList({
       { replace: false },
     );
   }, [onNewChat, onPicked, setSearchParams]);
+
+  const grouped = useMemo(
+    () => (sessions ? groupSessionsForSidebar(sessions) : []),
+    [sessions],
+  );
+  const activeClusterKey = sessions?.find((row) => row.id === activeSessionId)?.cluster_key?.trim() || "";
+
+  const controlRun = async (session: SidebarSession, action: "pause" | "resume") => {
+    const profile = session.profile || undefined;
+    try {
+      if (action === "pause") await pauseSession(session.id, profile);
+      else await resumeSession(session.id, profile);
+      reload();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "failed to update session");
+    }
+  };
+
+  const renderRunDot = (state: SidebarSession["run_state"]) => {
+    if (state === "running") {
+      return (
+        <span
+          className="inline-block h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-emerald-400"
+          title={t.sessions.sessionRunning ?? "Running"}
+          aria-label={t.sessions.sessionRunning ?? "Running"}
+        />
+      );
+    }
+    if (state === "paused") {
+      return (
+        <span
+          className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-amber-400/80"
+          title={t.sessions.sessionPaused ?? "Paused"}
+          aria-label={t.sessions.sessionPaused ?? "Paused"}
+        />
+      );
+    }
+    return null;
+  };
+
+  const renderSessionRow = (s: SidebarSession, nested = false) => {
+    const isActive = s.id === activeSessionId;
+    const canControl = s.run_state === "running" || s.run_state === "paused";
+    return (
+      <div key={`${s.profile ?? ""}:${s.id}`} className="group flex items-stretch gap-0.5">
+      <ListItem
+        onClick={() => pick(s)}
+        aria-current={isActive ? "true" : undefined}
+        className={cn(
+          "min-w-0 flex-1 flex-col items-start gap-0.5 rounded px-2 py-1.5",
+          "normal-case tracking-normal",
+          nested && "pl-5",
+          isActive
+            ? "bg-primary/10 text-foreground border-l-2 border-primary"
+            : "text-text-secondary hover:bg-midground/5 hover:text-foreground",
+        )}
+      >
+        <span className="flex w-full min-w-0 items-center gap-1.5">
+          {renderRunDot(s.run_state)}
+          <span className="min-w-0 flex-1 truncate text-sm font-medium">
+            {rowLabel(s, t.sessions.untitledSession)}
+          </span>
+          {showAllProfiles && s.profile && (
+            <span className="shrink-0 rounded border border-current/20 px-1 py-px text-[0.625rem] uppercase tracking-wide text-text-tertiary">
+              {s.profile}
+            </span>
+          )}
+        </span>
+        <span className="flex w-full items-center gap-1.5 text-[0.6875rem] text-text-tertiary">
+          <span>{timeAgo(s.last_active)}</span>
+          {s.message_count > 0 && (
+            <>
+              <span aria-hidden>·</span>
+              <span>{s.message_count} msgs</span>
+            </>
+          )}
+          {s.source && s.source !== "cli" && (
+            <>
+              <span aria-hidden>·</span>
+              <span className="truncate">{s.source}</span>
+            </>
+          )}
+        </span>
+      </ListItem>
+      {canControl && (
+        <button
+          type="button"
+          className="shrink-0 self-center rounded px-1 py-1 text-text-tertiary opacity-0 hover:text-foreground group-hover:opacity-100 focus:opacity-100"
+          aria-label={
+            s.run_state === "paused"
+              ? (t.sessions.resumeSession ?? "Resume")
+              : (t.sessions.pauseSession ?? "Pause")
+          }
+          title={
+            s.run_state === "paused"
+              ? (t.sessions.resumeSession ?? "Resume")
+              : (t.sessions.pauseSession ?? "Pause")
+          }
+          onClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            void controlRun(s, s.run_state === "paused" ? "resume" : "pause");
+          }}
+        >
+          {s.run_state === "paused" ? <Play className="size-3.5" /> : <Pause className="size-3.5" />}
+        </button>
+      )}
+      </div>
+    );
+  };
 
   const content = useMemo(() => {
     if (loading && sessions === null) {
@@ -208,45 +366,61 @@ export function ChatSessionList({
     }
     return (
       <div className="flex flex-col gap-0.5">
-        {sessions.map((s) => {
-          const isActive = s.id === activeSessionId;
+        {grouped.map((entry) => {
+          if (entry.kind === "session") return renderSessionRow(entry.session);
+          const expanded = expandedClusters[entry.key] ?? entry.key === activeClusterKey;
           return (
-            <ListItem
-              key={s.id}
-              onClick={() => pick(s.id)}
-              aria-current={isActive ? "true" : undefined}
-              className={cn(
-                "flex-col items-start gap-0.5 rounded px-2 py-1.5",
-                "normal-case tracking-normal",
-                isActive
-                  ? "bg-primary/10 text-foreground border-l-2 border-primary"
-                  : "text-text-secondary hover:bg-midground/5 hover:text-foreground",
-              )}
-            >
-              <span className="w-full truncate text-sm font-medium">
-                {rowLabel(s, t.sessions.untitledSession)}
-              </span>
-              <span className="flex w-full items-center gap-1.5 text-[0.6875rem] text-text-tertiary">
-                <span>{timeAgo(s.last_active)}</span>
-                {s.message_count > 0 && (
-                  <>
-                    <span aria-hidden>·</span>
-                    <span>{s.message_count} msgs</span>
-                  </>
-                )}
-                {s.source && s.source !== "cli" && (
-                  <>
-                    <span aria-hidden>·</span>
-                    <span className="truncate">{s.source}</span>
-                  </>
-                )}
-              </span>
-            </ListItem>
+            <div key={entry.key} className="flex flex-col gap-0.5">
+              <button
+                type="button"
+                onClick={() =>
+                  setExpandedClusters((prev) => ({ ...prev, [entry.key]: !prev[entry.key] }))
+                }
+                aria-expanded={expanded}
+                aria-label={
+                  expanded
+                    ? (t.sessions.collapseCluster ?? "Collapse cluster")
+                    : (t.sessions.expandCluster ?? "Expand cluster")
+                }
+                className="flex w-full flex-col items-start gap-0.5 rounded px-2 py-1.5 text-left text-text-secondary hover:bg-midground/5 hover:text-foreground"
+              >
+                <span className="flex w-full min-w-0 items-center gap-1">
+                  {expanded ? (
+                    <ChevronDown className="size-3.5 shrink-0" />
+                  ) : (
+                    <ChevronRight className="size-3.5 shrink-0" />
+                  )}
+                  {renderRunDot(entry.runState)}
+                  <span className="min-w-0 flex-1 truncate text-sm font-medium">
+                    {entry.title}
+                  </span>
+                </span>
+                <span className="flex w-full items-center gap-1.5 pl-4 text-[0.6875rem] text-text-tertiary">
+                  <span>
+                    {fillCount(
+                      t.sessions.clusterSessions ?? "{count} sessions",
+                      entry.sessions.length,
+                    )}
+                  </span>
+                  {entry.profiles.length > 0 && (
+                    <>
+                      <span aria-hidden>·</span>
+                      <span className="truncate">{entry.profiles.join(", ")}</span>
+                    </>
+                  )}
+                  <span aria-hidden>·</span>
+                  <span>{timeAgo(entry.lastActive)}</span>
+                </span>
+              </button>
+              {expanded && entry.sessions.map((session) => renderSessionRow(session, true))}
+            </div>
           );
         })}
       </div>
     );
-  }, [activeSessionId, error, loading, pick, reload, sessions, t]);
+    // renderSessionRow closes over pick/t/showAllProfiles; grouped + expandedClusters drive the tree.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSessionId, error, expandedClusters, grouped, loading, pick, reload, sessions, showAllProfiles, t]);
 
   return (
     <aside
@@ -270,6 +444,35 @@ export function ChatSessionList({
           <RefreshCw className={cn(loading && "animate-spin")} />
         </Button>
       </div>
+
+      {profiles.length > 1 && (
+        <div className="mx-2 mb-2 flex rounded border border-current/15 p-0.5 text-[0.6875rem]">
+          <button
+            type="button"
+            onClick={() => switchListScope("current")}
+            className={cn(
+              "flex-1 rounded px-1.5 py-1",
+              listScope === "current"
+                ? "bg-primary/10 text-foreground"
+                : "text-text-tertiary hover:text-foreground",
+            )}
+          >
+            {t.sessions.currentProfileSessions ?? "This profile"}
+          </button>
+          <button
+            type="button"
+            onClick={() => switchListScope("all")}
+            className={cn(
+              "flex-1 rounded px-1.5 py-1",
+              listScope === "all"
+                ? "bg-primary/10 text-foreground"
+                : "text-text-tertiary hover:text-foreground",
+            )}
+          >
+            {t.sessions.allProfiles ?? "All profiles"}
+          </button>
+        </div>
+      )}
 
       {onWorkspaceChange && (
         <ChatWorkspacePicker

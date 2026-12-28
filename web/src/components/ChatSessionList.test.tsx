@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 
-import { act } from 'react'
+import { act, useState } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { MemoryRouter } from 'react-router'
+import { MemoryRouter, useSearchParams } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { ChatSessionList } from './ChatSessionList'
@@ -53,13 +53,39 @@ vi.mock('@/i18n', () => ({
         newChat: 'New chat',
         noSessions: 'No sessions',
         title: 'Sessions',
-        untitledSession: 'Untitled session'
+        untitledSession: 'Untitled session',
+        allProfiles: 'All profiles',
+        currentProfileSessions: 'This profile',
+        clusterSessions: '{count} sessions',
+        expandCluster: 'Expand cluster',
+        collapseCluster: 'Collapse cluster',
+        pauseSession: 'Pause',
+        resumeSession: 'Resume',
+        sessionRunning: 'Running',
+        sessionPaused: 'Paused'
       }
     }
   })
 }))
 
 vi.mock('@/lib/api', () => ({ api: { getSessions } }))
+
+const runControl = vi.hoisted(() => ({
+  pauseSession: vi.fn(async () => ({ ok: true })),
+  resumeSession: vi.fn(async () => ({ ok: true }))
+}))
+
+vi.mock('@/lib/session-run-control', () => runControl)
+
+const profileScope = vi.hoisted(() => ({
+  currentProfile: 'default',
+  profiles: [] as string[],
+  setProfile: vi.fn()
+}))
+
+vi.mock('@/contexts/useProfileScope', () => ({
+  useProfileScope: () => profileScope
+}))
 
 vi.mock('@/lib/utils', () => ({
   cn: (...classes: Array<string | false | null | undefined>) => classes.filter(Boolean).join(' '),
@@ -95,6 +121,11 @@ describe('ChatSessionList', () => {
   beforeEach(() => {
     vi.useFakeTimers()
     getSessions.mockReset()
+    profileScope.profiles = []
+    profileScope.setProfile.mockReset()
+    runControl.pauseSession.mockClear()
+    runControl.resumeSession.mockClear()
+    window.localStorage?.clear()
     Object.defineProperty(document, 'visibilityState', {
       configurable: true,
       value: 'visible'
@@ -194,5 +225,200 @@ describe('ChatSessionList', () => {
 
     expect(getSessions).toHaveBeenCalledTimes(2)
     expect(container.textContent).toContain('Newly created session')
+  })
+
+  it('lists every profile and badges rows when All profiles is selected', async () => {
+    profileScope.profiles = ['default', 'tim']
+    getSessions.mockResolvedValue({
+      sessions: [
+        {
+          ...session('tim-1', 'Tim work'),
+          profile: 'tim',
+          last_active: 2
+        },
+        {
+          ...session('default-1', 'Default work'),
+          profile: 'default',
+          last_active: 1
+        }
+      ],
+      total: 2,
+      limit: 30,
+      offset: 0
+    })
+
+    await act(async () => {
+      root.render(
+        <MemoryRouter>
+          <ChatSessionList activeSessionId={null} />
+        </MemoryRouter>
+      )
+    })
+
+    expect(getSessions).toHaveBeenCalledWith(30, 0, 'all', 'recent')
+    expect(container.textContent).toContain('All profiles')
+    expect(container.textContent).toContain('tim')
+    expect(container.textContent).toContain('Tim work')
+  })
+
+  it('groups clustered sessions and expands them on click', async () => {
+    getSessions.mockResolvedValue({
+      sessions: [
+        {
+          ...session('finish', 'VPIM PR #591 Finish'),
+          cluster_key: 'pr:591',
+          cluster_title: 'PR #591',
+          profile: 'tim'
+        },
+        {
+          ...session('review', 'VPIM PR #591 Dev-Review'),
+          cluster_key: 'pr:591',
+          cluster_title: 'PR #591',
+          profile: 'devin'
+        }
+      ],
+      total: 2,
+      limit: 30,
+      offset: 0
+    })
+
+    await act(async () => {
+      root.render(
+        <MemoryRouter>
+          <ChatSessionList activeSessionId={null} />
+        </MemoryRouter>
+      )
+    })
+
+    expect(container.textContent).toContain('PR #591')
+    expect(container.textContent).not.toContain('VPIM PR #591 Finish')
+
+    const cluster = Array.from(container.querySelectorAll('button')).find((button) =>
+      button.textContent?.includes('PR #591')
+    )
+    expect(cluster).toBeTruthy()
+    await act(async () => {
+      cluster?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    })
+    expect(container.textContent).toContain('VPIM PR #591 Finish')
+    expect(container.textContent).toContain('VPIM PR #591 Dev-Review')
+  })
+
+  it('switches profile when a foreign-profile session is picked', async () => {
+    profileScope.profiles = ['default', 'tim']
+    getSessions.mockResolvedValue({
+      sessions: [{ ...session('tim-1', 'Tim work'), profile: 'tim' }],
+      total: 1,
+      limit: 30,
+      offset: 0
+    })
+
+    await act(async () => {
+      root.render(
+        <MemoryRouter>
+          <ChatSessionList activeSessionId={null} profile="" />
+        </MemoryRouter>
+      )
+    })
+
+    const row = Array.from(container.querySelectorAll('button')).find((button) =>
+      button.textContent?.includes('Tim work')
+    )
+    await act(async () => {
+      row?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    })
+    expect(profileScope.setProfile).toHaveBeenCalledWith('tim')
+  })
+
+  it('keeps the resume target after a cross-profile pick', async () => {
+    profileScope.profiles = ['default', 'tim']
+    getSessions.mockResolvedValue({
+      sessions: [{ ...session('tim-1', 'Tim work'), profile: 'tim' }],
+      total: 1,
+      limit: 30,
+      offset: 0
+    })
+
+    function SearchProbe() {
+      const [params] = useSearchParams()
+      return <div data-testid="search">{params.toString()}</div>
+    }
+
+    function Harness() {
+      const [profile, setProfile] = useState('')
+      profileScope.setProfile.mockImplementation((name: string) => setProfile(name))
+      return (
+        <>
+          <ChatSessionList activeSessionId={null} profile={profile} />
+          <SearchProbe />
+        </>
+      )
+    }
+    // mockImplementation is assigned during Harness render so the click can
+    // update the same mounted list the way ChatPage does after setProfile.
+
+    await act(async () => {
+      root.render(
+        <MemoryRouter initialEntries={['/chat']}>
+          <Harness />
+        </MemoryRouter>
+      )
+    })
+
+    const row = Array.from(container.querySelectorAll('button')).find((button) =>
+      button.textContent?.includes('Tim work')
+    )
+    await act(async () => {
+      row?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    })
+    expect(container.querySelector('[data-testid="search"]')?.textContent).toContain('resume=tim-1')
+  })
+
+  it('shows a running dot on the cluster header and pauses without navigating', async () => {
+    getSessions.mockResolvedValue({
+      sessions: [
+        {
+          ...session('finish', 'VPIM PR #591 Finish'),
+          cluster_key: 'pr:591',
+          cluster_title: 'PR #591',
+          profile: 'tim',
+          run_state: 'running'
+        },
+        {
+          ...session('review', 'VPIM PR #591 Dev-Review'),
+          cluster_key: 'pr:591',
+          cluster_title: 'PR #591',
+          profile: 'devin',
+          run_state: 'idle'
+        }
+      ],
+      total: 2,
+      limit: 30,
+      offset: 0
+    })
+
+    await act(async () => {
+      root.render(
+        <MemoryRouter>
+          <ChatSessionList activeSessionId={null} />
+        </MemoryRouter>
+      )
+    })
+
+    expect(container.querySelector('[aria-label="Running"]')).toBeTruthy()
+
+    const cluster = Array.from(container.querySelectorAll('button')).find((button) =>
+      button.textContent?.includes('PR #591')
+    )
+    await act(async () => {
+      cluster?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    })
+
+    const pause = container.querySelector('[aria-label="Pause"]') as HTMLButtonElement | null
+    expect(pause).toBeTruthy()
+    await act(async () => {
+      pause?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    })
+    expect(runControl.pauseSession).toHaveBeenCalledWith('finish', 'tim')
   })
 })

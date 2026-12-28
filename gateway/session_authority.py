@@ -756,6 +756,10 @@ class SessionAuthority:
     async def _submit(self, actor, request, *, queue_only=False, _kanban_card=None, replaces=None, supersedes=None,
                       api_target=None, hosted=None):
         self._require_admission_open(queue_only=queue_only)
+        from hermes_cli.session_run_control import session_is_paused
+        home = authority_persistence(self).scope.profile_dir
+        if session_is_paused(home, request.ref.session_id):
+            raise AuthorityRefusal('session_paused')
         if (request.intent != 'queue' or not {'text'} <= set(request.payload) <= {
                 'text', 'attachments', 'finite', 'unattended', 'surface', 'voice_context', 'interrupted',
                 'voice_turn', 'display_kind', 'title_preview', 'turn_author', 'api_text', 'model_override', 'clarify_batch',
@@ -1225,6 +1229,9 @@ class SessionAuthority:
                 # waits queued, as main's pending slot did; /stop and /new still cancel it.
                 return 'classic_busy', first
             self._require_admission_open()
+            from hermes_cli.session_run_control import session_is_paused
+            if session_is_paused(authority_persistence(self).scope.profile_dir, ref.session_id):
+                return False, first
             from gateway.session_runtime_workers import tracked_write
             live.rescan = False  # a _schedule from here on may not be visible to this claim's read
             # The row these checks validated, never whichever is first when the write runs: a
