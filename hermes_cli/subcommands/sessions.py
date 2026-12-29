@@ -46,6 +46,26 @@ def _add_refresh_prompts(sessions_subparsers) -> None:
 _ALL_HELP = "Show every source (cron, webhook, push, kanban, tool, one-shot) and sessions with no messages"
 
 
+def _add_retitle(sessions_subparsers) -> None:
+    retitle = sessions_subparsers.add_parser(
+        "retitle", help="Give untitled sessions a short title from their first user message",
+        description="Backfill titles for sessions that still have none. Existing titles, "
+            "including names set by the user or by a kanban/cron job, are never overwritten.")
+    _flag(retitle, "--untitled", help="Title sessions that currently have no title")
+    retitle.add_argument(
+        "--limit", type=int, default=50, help="Maximum untitled sessions to title (default: 50)")
+    skills = sessions_subparsers.add_parser(
+        "retitle-skills", help="Re-title sessions whose auto-title came from a /skill's own text",
+        description="Sessions opened with a /skill were auto-titled from the expanded "
+            "message, which embeds the whole skill body — so the title "
+            "describes the SKILL, not the request. This regenerates those "
+            "titles from what the user actually typed. Lists what it would "
+            "change unless --apply is passed.")
+    _flag(skills, "--apply", help="Write the new titles (default: dry run)")
+    skills.add_argument(
+        "--limit", type=int, default=200, help="Maximum sessions to examine (default: 200)")
+
+
 def _add_browse(sessions_subparsers) -> None:
     browse = sessions_subparsers.add_parser(
         "browse", help="Interactive session picker — browse, search, and resume sessions")
@@ -326,17 +346,7 @@ def build_sessions_parser(subparsers, *, cmd_sessions: Callable) -> None:
     sessions_pinned = sessions_subparsers.add_parser("pinned", help="List pinned sessions")
     add_json_flag(sessions_pinned, "Emit machine-readable JSON (for backup/restore scripting)")
 
-    sessions_retitle = sessions_subparsers.add_parser(
-        "retitle-skills", help="Re-title sessions whose auto-title came from a /skill's own text",
-        description="Sessions opened with a /skill were auto-titled from the expanded "
-            "message, which embeds the whole skill body — so the title "
-            "describes the SKILL, not the request. This regenerates those "
-            "titles from what the user actually typed. Lists what it would "
-            "change unless --apply is passed.")
-    _flag(sessions_retitle, "--apply", help="Write the new titles (default: dry run)")
-    sessions_retitle.add_argument(
-        "--limit", type=int, default=200, help="Maximum sessions to examine (default: 200)")
-
+    _add_retitle(sessions_subparsers)
     _add_browse(sessions_subparsers)
 
     sessions_import = sessions_subparsers.add_parser(

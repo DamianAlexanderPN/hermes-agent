@@ -985,6 +985,68 @@ def _cmd_pinned(args, *, persistence=None):
         print(f"{title:<32} {_relative_time(s.last_active, session_id=sid):<13} {(s.session.source or '-'):<9} {sid}")
 
 
+def _cmd_retitle(args, *, persistence=None):
+    if not getattr(args, "untitled", False):
+        print("Pass --untitled to title sessions that currently have no title.")
+        return 1
+    from agent.title_generator import derive_title, generate_title, is_titleable_user_message
+    from persistence.conversation.sessions import SessionOrder, SessionQuery, SessionWindow, TitleSource
+
+    limit = max(1, int(getattr(args, "limit", 50) or 50))
+    untitled = []
+    offset = 0
+    page = 100
+    while len(untitled) < limit:
+        rows = persistence.sessions.list_sessions(
+            SessionQuery(min_message_count=1, order=SessionOrder.LAST_ACTIVE),
+            SessionWindow(limit=page, offset=offset),
+        )
+        if not rows:
+            break
+        for entry in rows:
+            if str(entry.session.title or "").strip():
+                continue
+            untitled.append(entry)
+            if len(untitled) >= limit:
+                break
+        if len(rows) < page:
+            break
+        offset += page
+    if not untitled:
+        print("No untitled sessions with messages.")
+        return
+    print(f"{len(untitled)} untitled session(s):")
+    changed = 0
+    for entry in untitled:
+        session_id = str(entry.session.session_id)
+        text = (entry.preview or "").strip()
+        if not is_titleable_user_message(text):
+            print(f"  {session_id}\n    skipped: no titleable user message")
+            continue
+        title, source = generate_title(text), TitleSource.LLM
+        if not title:
+            title, source = derive_title(text), TitleSource.DERIVED
+        if not title:
+            print(f"  {session_id}\n    skipped: title generation failed")
+            continue
+        try:
+            written = persistence.sessions.set_auto_title(session_id, title, source=source)
+        except ValueError:
+            try:
+                title = persistence.sessions.next_title_in_lineage(title)
+                written = persistence.sessions.set_auto_title(session_id, title, source=source)
+            except ValueError:
+                written = False
+        except PersistenceError:
+            written = False
+        if not written:
+            print(f"  {session_id}\n    kept untitled")
+            continue
+        print(f"  {session_id}\n    → {title!r}")
+        changed += 1
+    print(f"✓ Titled {changed} session(s).")
+
+
 def _cmd_retitle_skills(args, *, persistence=None):
     from session_rules.turns import describe_skill_invocation
     from agent.title_generator import generate_title
@@ -1466,7 +1528,7 @@ _DB_HANDLERS = {
     "list": _cmd_list, "export": _cmd_export, "delete": _cmd_delete, "rename": _cmd_rename, "pinned": _cmd_pinned,
     "prune": partial(_cmd_prune_or_archive, action="prune"), "pin": partial(_cmd_pin, pinning=True),
     "archive": partial(_cmd_prune_or_archive, action="archive"), "unpin": partial(_cmd_pin, pinning=False),
-    "retitle-skills": _cmd_retitle_skills, "browse": _cmd_browse, "optimize": _cmd_optimize,
+    "retitle": _cmd_retitle, "retitle-skills": _cmd_retitle_skills, "browse": _cmd_browse, "optimize": _cmd_optimize,
     "clean-markers": _cmd_clean_markers, "optimize-storage": _cmd_optimize_storage,
     "repair-routing": _cmd_repair_routing, "repair-prompts": _cmd_repair_prompts, "stats": _cmd_stats,
     "refresh-prompts": _cmd_refresh_prompts,
