@@ -40,7 +40,7 @@ import {
  */
 export function ProfileProvider({ children }: { children: ReactNode }) {
   const [searchParams, setSearchParams] = useSearchParams();
-  const { pathname, state: locationState } = useLocation();
+  const { pathname, search, state: locationState } = useLocation();
   const [profiles, setProfiles] = useState<string[]>([]);
   const [currentProfile, setCurrentProfile] = useState("default");
   const bootstrapProfile = dashboardInitialProfile();
@@ -72,17 +72,16 @@ export function ProfileProvider({ children }: { children: ReactNode }) {
 
   // Re-assert ?profile= after navigations that dropped it (bare nav links)
   // and after state-only changes. No-ops when already in sync.
+  // Copy `location.search` into a fresh URLSearchParams and pass that object
+  // to setSearchParams: React Router's functional updater closes over the
+  // searchParams from the render that created it, so a sibling navigation
+  // (Chat sidebar `?resume=`) would otherwise be written back out of the URL.
   useEffect(() => {
     if ((profile || "") === (urlProfile ?? "")) return;
-    setSearchParams(
-      (prev) => {
-        const next = new URLSearchParams(prev);
-        if (profile) next.set("profile", profile);
-        else next.delete("profile");
-        return next;
-      },
-      { replace: true, state: locationState },
-    );
+    const next = new URLSearchParams(search);
+    if (profile) next.set("profile", profile);
+    else next.delete("profile");
+    setSearchParams(next, { replace: true, state: locationState });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pathname, urlProfile, profile]);
 
@@ -127,17 +126,12 @@ export function ProfileProvider({ children }: { children: ReactNode }) {
     (name: string) => {
       setManagementProfile(name);
       setProfileState(name);
-      setSearchParams(
-        (prev) => {
-          const next = new URLSearchParams(prev);
-          if (name) next.set("profile", name);
-          else next.delete("profile");
-          return next;
-        },
-        { replace: true },
-      );
+      const next = new URLSearchParams(search);
+      if (name) next.set("profile", name);
+      else next.delete("profile");
+      setSearchParams(next, { replace: true });
     },
-    [setSearchParams],
+    [search, setSearchParams],
   );
 
   const value = useMemo(

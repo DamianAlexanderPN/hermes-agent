@@ -7,9 +7,10 @@
  * Selecting a row sets `/chat?resume=<id>`; ChatPage treats the resume
  * target as part of the PTY identity, so the change tears down the current
  * terminal child and respawns it resuming that conversation (see ChatPage.tsx).
- * A row that belongs to another profile also switches the dashboard profile
- * first. The "New session" action clears the resume param, which spawns a
- * fresh PTY.
+ * A row that belongs to another profile switches the dashboard profile and
+ * sets `?resume=` in the same navigation, so the PTY respawns once against
+ * that session. The "New session" action clears the resume param, which
+ * spawns a fresh PTY.
  *
  * Best-effort, like ChatSidebar: a failed fetch surfaces a small inline
  * error with a retry affordance and the terminal pane keeps working.
@@ -25,7 +26,7 @@ import { ListItem } from "@nous-research/ui/ui/components/list-item";
 import { Spinner } from "@nous-research/ui/ui/components/spinner";
 import { AlertCircle, ChevronDown, ChevronRight, MessageSquarePlus, Pause, Play, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useSearchParams } from "react-router";
+import { useLocation, useSearchParams } from "react-router";
 
 import { ChatWorkspacePicker } from "@/components/ChatWorkspacePicker";
 import { useProfileScope } from "@/contexts/useProfileScope";
@@ -34,8 +35,6 @@ import { api } from "@/lib/api";
 import {
   groupSessionsForSidebar,
   readSessionListScope,
-  takePendingSessionResume,
-  writePendingSessionResume,
   writeSessionListScope,
   type SidebarSession,
 } from "@/lib/chat-session-clusters";
@@ -94,7 +93,8 @@ export function ChatSessionList({
   onWorkspaceChange,
 }: ChatSessionListProps) {
   const { t } = useI18n();
-  const { currentProfile, profiles, setProfile } = useProfileScope();
+  const { currentProfile, profiles } = useProfileScope();
+  const location = useLocation();
   const [, setSearchParams] = useSearchParams();
   const [sessions, setSessions] = useState<SidebarSession[] | null>(null);
   const [loading, setLoading] = useState(false);
@@ -163,47 +163,33 @@ export function ChatSessionList({
   }, []);
 
   // Picking a row sets `/chat?resume=<id>`. A session owned by another
-  // profile switches the dashboard profile first so the PTY resumes against
-  // that profile's store. Re-picking the row already in the terminal is a
-  // no-op (avoids a needless PTY teardown).
+  // profile writes `?profile=` in that same navigation. ProfileProvider
+  // adopts the URL param during render, so the PTY sees the new profile and
+  // resume target together. Calling setProfile() here would flip state first
+  // and let the URL-sync effect rewrite the query from a stale snapshot,
+  // dropping `resume` until a second click.
   const pick = useCallback(
     (session: SidebarSession) => {
       onPicked?.();
       const owner = session.profile || activeProfile;
       const needsProfileSwitch = !!owner && owner !== activeProfile;
       if (session.id === activeSessionId && !needsProfileSwitch) return;
+      const next = new URLSearchParams(location.search);
+      next.set("resume", session.id);
       if (needsProfileSwitch) {
-        // Persist across the remount that a profile switch can cause, then
-        // apply `?resume=` after ProfileProvider rewrites the query string.
-        writePendingSessionResume(session.id);
-        setProfile(owner === currentProfile ? "" : owner);
-        return;
+        next.set("profile", owner === currentProfile ? "" : owner);
       }
-      setSearchParams(
-        (prev) => {
-          const next = new URLSearchParams(prev);
-          next.set("resume", session.id);
-          return next;
-        },
-        { replace: false },
-      );
+      setSearchParams(next, { replace: false });
     },
-    [activeProfile, activeSessionId, currentProfile, onPicked, setProfile, setSearchParams],
+    [
+      activeProfile,
+      activeSessionId,
+      currentProfile,
+      location.search,
+      onPicked,
+      setSearchParams,
+    ],
   );
-
-  useEffect(() => {
-    const resumeId = takePendingSessionResume();
-    if (!resumeId) return;
-    setSearchParams(
-      (prev) => {
-        const next = new URLSearchParams(prev);
-        next.set("resume", resumeId);
-        return next;
-      },
-      { replace: false },
-    );
-  }, [profile, setSearchParams]);
-
 
   // "New chat" prefers ChatPage's robust handler (clears resume + forces a
   // PTY respawn even from an already-fresh session). Fallback: clear the
