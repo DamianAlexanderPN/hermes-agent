@@ -313,10 +313,16 @@ describe('ChatSessionList', () => {
       offset: 0
     })
 
+    function SearchProbe() {
+      const [params] = useSearchParams()
+      return <div data-testid="search">{params.toString()}</div>
+    }
+
     await act(async () => {
       root.render(
-        <MemoryRouter>
+        <MemoryRouter initialEntries={['/chat']}>
           <ChatSessionList activeSessionId={null} profile="" />
+          <SearchProbe />
         </MemoryRouter>
       )
     })
@@ -327,7 +333,9 @@ describe('ChatSessionList', () => {
     await act(async () => {
       row?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
     })
-    expect(profileScope.setProfile).toHaveBeenCalledWith('tim')
+    const search = container.querySelector('[data-testid="search"]')?.textContent ?? ''
+    expect(search).toContain('profile=tim')
+    expect(search).toContain('resume=tim-1')
   })
 
   it('keeps the resume target after a cross-profile pick', async () => {

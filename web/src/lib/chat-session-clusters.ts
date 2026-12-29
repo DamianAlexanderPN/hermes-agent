@@ -64,7 +64,6 @@ export function groupSessionsForSidebar(sessions: SidebarSession[]): SessionList
 }
 
 export const SESSION_LIST_SCOPE_STORAGE_KEY = "hermes.chatSessionList.profileScope";
-export const SESSION_LIST_PENDING_RESUME_KEY = "hermes.chatSessionList.pendingResume";
 
 function storage(): Storage | null {
   try {
@@ -89,32 +88,5 @@ export function writeSessionListScope(scope: "all" | "current"): void {
     storage()?.setItem(SESSION_LIST_SCOPE_STORAGE_KEY, scope);
   } catch {
     // Best-effort persistence.
-  }
-}
-
-function sessionStore(): Storage | null {
-  try {
-    return window.sessionStorage ?? null;
-  } catch {
-    return null;
-  }
-}
-
-export function writePendingSessionResume(sessionId: string | null): void {
-  try {
-    if (sessionId) sessionStore()?.setItem(SESSION_LIST_PENDING_RESUME_KEY, sessionId);
-    else sessionStore()?.removeItem(SESSION_LIST_PENDING_RESUME_KEY);
-  } catch {
-    // Best-effort: a remount after profile switch still tries the in-memory path.
-  }
-}
-
-export function takePendingSessionResume(): string | null {
-  try {
-    const value = sessionStore()?.getItem(SESSION_LIST_PENDING_RESUME_KEY) ?? null;
-    if (value) sessionStore()?.removeItem(SESSION_LIST_PENDING_RESUME_KEY);
-    return value;
-  } catch {
-    return null;
   }
 }

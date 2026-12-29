@@ -107,4 +107,17 @@ describe("ProfileProvider URL sync", () => {
     expect(seen()).toEqual({ profile: "alpha", url: "/chat?profile=alpha" });
     expect(seenState()).toEqual({ learnSeed: "keep me" });
   });
+
+  it("keeps ?resume= when the switcher changes profile", async () => {
+    await mount("/chat?resume=sess-1&profile=alpha");
+    expect(seen()).toEqual({
+      profile: "alpha",
+      url: "/chat?resume=sess-1&profile=alpha",
+    });
+
+    await act(async () => container.querySelector("button")!.click());
+    expect(seen().profile).toBe("gamma");
+    expect(seen().url).toContain("resume=sess-1");
+    expect(seen().url).toContain("profile=gamma");
+  });
 });
