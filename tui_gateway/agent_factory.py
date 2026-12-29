@@ -43,6 +43,18 @@ def _resolve_agent_platform(source: str | None) -> str:
     return _resolve_session_source(source)
 
 
+def _agent_writer_handle(session_db, persistence):
+    """Writer handle beside the agent's store. A Persistence ``session_db`` is its own handle."""
+    if persistence is not None:
+        return persistence
+    store = session_db if session_db is not None else _get_db()
+    from agent.title_generator import titles_persistence
+    handle = titles_persistence(store)
+    if handle is not None:
+        return handle
+    return _launch_persistence() if session_db is None else None
+
+
 def _config_model_target() -> tuple[str, str]:
     """(model, provider) selected by config.yaml — and ONLY config: the HERMES_MODEL launch seed fed into
     the per-turn sync would be replayed as a /model switch and persisted globally, or pin the session so
@@ -687,7 +699,7 @@ def _make_agent(
         service_tier=service_tier_override if service_tier_override is not None else _load_service_tier(),
         enabled_toolsets=onboarding_toolsets(_load_enabled_toolsets(platform),
                                              session_db if session_db is not None else _get_db(), session_id or key,
-                                             persistence=persistence if session_db is not None else _launch_persistence()),
+                                             persistence=_agent_writer_handle(session_db, persistence)),
         disabled_toolsets=_load_disabled_toolsets(),
         # OpenRouter provider_routing prefs (gateway + CLI parity).
         providers_allowed=_pr.get("only"), providers_ignored=_pr.get("ignore"), providers_order=_pr.get("order"),
@@ -698,7 +710,7 @@ def _make_agent(
         # Builds that run before the record exists (branch, eager resume, compute host) pass it explicitly.
         user_id=auth_user_id if auth_user_id is not None else _session_auth_user_id(session),
         session_db=session_db if session_db is not None else _get_db(),
-        persistence=persistence if session_db is not None else _launch_persistence(),
+        persistence=_agent_writer_handle(session_db, persistence),
         ephemeral_system_prompt=system_prompt or None,
         checkpoints_enabled=_resolve_checkpoints_enabled(cfg),
         pass_session_id=is_truthy_value(os.environ.get("HERMES_TUI_PASS_SESSION_ID")),

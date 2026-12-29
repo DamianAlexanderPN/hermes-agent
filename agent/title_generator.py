@@ -702,8 +702,24 @@ def generate_title(
         return None
 
 
+def titles_persistence(session_db, persistence=None):
+    """Writer handle for title reads/writes: the explicit handle, or ``session_db`` when it is one.
+
+    TUI/dashboard agents sometimes hold the profile store as ``_session_db`` and omit
+    ``persistence``. Title writes then used to call SessionDB methods the handle does not
+    have, fail closed, and leave the session untitled.
+    """
+    if persistence is not None:
+        return persistence
+    from persistence_assembly import Persistence
+    if isinstance(session_db, Persistence) and not session_db.read_only:
+        return session_db
+    return None
+
+
 def _has_upgraded_title(session_db, session_id: str, *, persistence=None) -> bool:
     """True when the session already carries an ``llm``/``user`` title (or the check fails)."""
+    persistence = titles_persistence(session_db, persistence)
     try:
         if persistence is not None:
             from persistence.conversation.sessions import TitleSource
@@ -726,6 +742,7 @@ def _persist_session_title(session_db, session_id, title, *, source, dedupe=True
     ``ValueError`` means the name is taken by an unrelated session (the unique-title index); rather than
     leave the session untitled (#50537), append a ``#N`` suffix via ``get_next_title_in_lineage``.
     """
+    persistence = titles_persistence(session_db, persistence)
     if persistence is not None:
         from persistence.conversation.sessions import TitleSource
 
@@ -812,6 +829,7 @@ def auto_title_session(
     exception escape (the threading excepthook would spray a traceback into the terminal); the canonical
     trigger is the post-``hermes update`` window where lazy imports read NEW source against OLD modules."""
     try:
+        persistence = titles_persistence(session_db, persistence)
         if not session_db or not session_id or _has_upgraded_title(session_db, session_id, persistence=persistence):
             return
         # This thread starts AFTER the turn's ambient context was reset; republish it so the call carries
@@ -869,6 +887,7 @@ def _is_real_user_turn(message: Any) -> bool:
 
 def _session_is_untitled(session_db, session_id: str, *, persistence=None) -> bool:
     """No title of any provenance; False when it can't tell (no model call per turn for an unreadable title)."""
+    persistence = titles_persistence(session_db, persistence)
     getter = persistence.sessions.get_title if persistence is not None else getattr(session_db, "get_session_title", None)
     try:
         return callable(getter) and not str(getter(session_id) or "").strip()
@@ -919,6 +938,7 @@ def maybe_auto_title(
     UNSTARTED for the caller to hand to ``start_title_upgrade`` once the turn's model request settled."""
     if not session_db or not session_id or not user_message:
         return None
+    persistence = titles_persistence(session_db, persistence)
     # History may be pre- or post-message. Past the opening turn, skip once the session holds an
     # ``llm``/``user`` name: count alone left a machinery-opened session nameless, and a ``derived``
     # name is still a placeholder (instant slice, or the model's greeting title for a bare "hi") that

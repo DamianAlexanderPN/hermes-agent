@@ -327,6 +327,12 @@ You can also rename existing sessions from the command line:
 hermes sessions rename 20250305_091523_a1b2c3d4 "refactoring auth module"
 ```
 
+Untitled sessions get a short automatic title after the first user message. To name sessions that are already stored without a title:
+
+```bash
+hermes sessions retitle --untitled --limit 50
+```
+
 ### Title Rules
 
 - **Unique** — no two sessions can share the same title

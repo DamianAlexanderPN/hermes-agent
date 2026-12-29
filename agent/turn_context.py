@@ -253,6 +253,9 @@ def _maybe_title_session_at_turn_start(
             if not getattr(agent, "_session_db_created", False):
                 return
         persistence = agent_interface(agent)
+        if persistence is None:
+            from agent.title_generator import titles_persistence
+            persistence = titles_persistence(session_db)
         if platform == "subagent":
             apply_subagent_title(session_db, session_id, user_text, persistence=persistence)
             return
